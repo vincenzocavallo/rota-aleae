@@ -31,7 +31,7 @@ forge script scripts/DeployRotaVault.s.sol:DeployRotaVault \
 
 ## 3. Deploy and verify
 
-Confirm that the sender is the intended permanent admin and subscription owner, and that the network is Ethereum Sepolia. The admin cannot rotate keys or withdraw prize liquidity. Check the coordinator and gas lane against the [supported networks](https://docs.chain.link/vrf/v2-5/supported-networks).
+Confirm that the sender is the intended permanent admin and subscription owner, and that the network is Ethereum Sepolia. The vault admin address is permanent. While paused, the admin can withdraw free liquidity. Check the coordinator and gas lane against the [supported networks](https://docs.chain.link/vrf/v2-5/supported-networks).
 
 After reviewing the simulation, repeat the script command with `--broadcast` for Sepolia only. Set `VAULT` to the new vault address and verify that the subscription lists the address printed below.
 
@@ -53,7 +53,9 @@ If one transaction fails, inspect the receipts before rerunning anything. A depl
 
 ## 4. Validate a live round
 
-After wheel registration the admin must call `fillRefundPool()` with Sepolia ETH. The script leaves this fund empty. For example, 1 ETH covers ten simultaneous unanswered spins. Funds are dedicated to refunds and cannot be withdrawn by the admin. Check `refundPool() - reservedRefunds()` before inviting players.
+Always use the vault that recorded the spin for claims and refunds. Before enabling the frontend, run `forge test --hardfork amsterdam --isolate --match-path 'tests/fork/*' -vvvv`. Confirm that `callbackGasLimit()` on the adapter matches the coordinator maximum. The admin may update the registered gas lane and positive subscription threshold in wei via `configureBilling(bytes32,uint96)` on the adapter. This affects future requests only. Check the [billing model](https://docs.chain.link/vrf/v2-5/billing) before changing settings.
+
+After wheel registration the admin must call `fillRefundPool()` with Sepolia ETH. The script leaves this fund empty. For example, 1 ETH covers ten simultaneous unanswered spins. Reserved funds stay in the vault until timely receipt or refund. Check `refundPool() - reservedRefunds()` before inviting players.
 
 Run `testOracle()` on the vault as admin. Match the adapter's `ProbeRequested` and `ProbeAnswered` by ID and verify the timely flag. This diagnostic costs subscription funds. A request receipt alone does not demonstrate delivery.
 
@@ -65,10 +67,8 @@ Keep the subscription funded independently of `fill()`. Meeting the minimum does
 
 Record the request and settlement blocks, callback success, gas consumption and actual subscription charge. Check a positive claim against the player's outstanding credit and the pool. A zero award is a completed spin. A missing callback is unresolved. Monitor subscription runway, pending request age, deferred deliveries, pool liquidity and outstanding debt.
 
-Check `paused()` on the vault and compare `subscriptionBalance()` with `MIN_SUBSCRIPTION_BALANCE()` on the adapter before play. If the balance is low, top up the subscription. Also check refund coverage and `isOracleHealthy()` on the vault. Three unanswered spins aged ten minutes block new spins. If timely callbacks do not restore availability, call `testOracle()` during the block and wait for a fresh response within ten minutes. Retry an unanswered probe only after ten minutes. If the coordinator read fails, resolve that error before retrying.
+Check `paused()` on the vault and compare `subscriptionBalance()` with `minSubscriptionBalance()` on the adapter before play. If the balance is low, top up the subscription. Also check refund coverage and `isOracleHealthy()` on the vault. Three unanswered spins aged ten minutes block new spins. If timely callbacks do not restore availability, call `testOracle()` during the block and wait for a fresh response within ten minutes. Retry an unanswered probe only after ten minutes. If the coordinator read fails, resolve that error before retrying.
 
-The admin can call `stop()` to suspend purchases and new spins, then `resume()` to reopen them. Continue monitoring callbacks and stored results throughout a pause. Claims and refunds remain available.
+The admin can call `stop()` to suspend purchases and new spins, then `resume()` to reopen them. Continue monitoring callbacks and stored results throughout a pause. Claims and refunds remain available. While paused, `withdrawAll()` sends all uncommitted ETH to the admin, including fees. See [paused withdrawals](ARCHITECTURE.md#paused-withdrawals) for the retained balances. Recheck both pools before resuming.
 
 For an unanswered spin compare the current block timestamp with `refundDeadline(spinId)`. At or after a nonzero deadline the original pending player can call `claimRefund(spinId)`. A late word is discarded regardless of refund collection. A timely deferred result has a zero deadline and must use `deliver(requestId)`. Review the [selective delay risk and accounting](ARCHITECTURE.md#sepolia-refunds-and-outage-recovery).
-
-No live deployment is asserted by this guide.

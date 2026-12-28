@@ -71,6 +71,10 @@ contract VaultActions is Test {
         }
     }
 
+    function pendingCount() external view returns (uint256) {
+        return pending.length;
+    }
+
     function resolve(uint256 seed, uint256 word) external {
         if (pending.length == 0) return;
         uint256 index = seed % pending.length;
@@ -143,6 +147,7 @@ contract RotaVaultInvariantTest is Test {
             assertEq(vault.claimableBalance(player), actions.owed(player));
             outstanding += actions.owed(player);
         }
+        assertEq(vault.openSpins(), actions.pendingCount());
         assertEq(vault.totalClaimable(), outstanding);
         assertEq(outstanding, actions.awarded() - actions.paid());
         assertEq(vault.token().totalSupply(), actions.sold() - actions.spins());

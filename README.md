@@ -61,7 +61,7 @@ git submodule update --init --recursive
 forge build
 ```
 
-The project uses Solidity 0.8.20. Git submodules pin OpenZeppelin Contracts v5.0.2 and forge-std v1.18.0. The required [Chainlink sources](lib/chainlink-contracts/README.md) are included in the repository.
+The project uses Solidity 0.8.20 with the optimizer enabled for 200 runs. Git submodules pin OpenZeppelin Contracts v5.0.2 and forge-std v1.18.0. The required [Chainlink sources](lib/chainlink-contracts/README.md) are included in the repository.
 
 Local tests require no wallet, running node or `.env` file. Once the dependencies and compiler are installed, they work offline.
 
@@ -73,7 +73,9 @@ Run the same formatting and test checks as CI.
 
 ```sh
 forge fmt --check
+forge build
 forge test --no-match-path 'tests/fork/*' -vv
+forge test --hardfork amsterdam --isolate --match-contract SepoliaVRFTest -vv
 ```
 
 ### Test suites
@@ -82,7 +84,7 @@ forge test --no-match-path 'tests/fork/*' -vv
 | --- | --- | --- |
 | [Unit and fuzz](tests/unit/) | Purchases, allowances, prize boundaries, callbacks and claims | `forge test --match-path 'tests/unit/*' -vv` |
 | [Invariants](tests/invariant/) | Token supply, balances, fees and outstanding winnings across sequences of operations | `forge test --match-path 'tests/invariant/*' -vv` |
-| [Sepolia fork](tests/fork/) | Deployment, consumer registration and request acceptance | `forge test --match-path 'tests/fork/*' -vv` |
+| [Sepolia fork](tests/fork/) | Deployment, registration, spin requests, simulated callbacks, claims and timeout refunds | `forge test --match-path 'tests/fork/*' -vv` |
 
 ### Sepolia fork tests
 
@@ -107,7 +109,10 @@ Fork tests run against isolated state and send no transactions to Sepolia. Live 
 ```sh
 forge coverage --no-match-path 'tests/fork/*' --exclude-tests --report summary
 forge build --sizes
+forge inspect RotaVault deployedBytecode | awk '{print (length($0)-2)/2 " runtime bytes"}'
 ```
+
+Foundry v1.11.0 omits RotaVault from both summaries. The coverage total excludes the vault. The final command measures its runtime bytecode separately.
 
 ### Payout simulation
 
@@ -130,12 +135,14 @@ The [deployment script](scripts/DeployRotaVault.s.sol) supports two networks.
 
 The vault starts active. The admin can call `stop()` and `resume()`. When `paused()` is true, purchases and new spins revert. Transfers, pending results, retries, claims, fee withdrawals and pool funding remain available.
 
-On Sepolia each spin requires a successful native subscription balance check of at least 0.31 Sepolia ETH. A failed check preserves the ticket and allowance. The admin must also fund `fillRefundPool()` separately. Each spin reserves 0.1 ETH. Three unanswered spins aged ten minutes block new spins until recovery. See [refunds and outage recovery](docs/ARCHITECTURE.md#sepolia-refunds-and-outage-recovery). See [Sepolia randomness](docs/ARCHITECTURE.md#sepolia-randomness) for the reserve estimate and its limits.
+While paused, the admin can use `withdrawAll()` to collect fees, surplus and uncommitted prize and refund funds. The vault keeps all reserved refunds and retains as much of the prize pool as needed to cover unpaid winnings plus one jackpot per open spin, up to the funded pool balance. Unspent tickets have no ETH redemption guarantee.
+
+On Sepolia the adapter reads the coordinator callback maximum per request. The admin can change the registered gas lane and minimum native subscription balance (initially 0.31 Sepolia ETH). A failed check preserves the ticket and allowance. The admin must also fund `fillRefundPool()` separately. Each spin reserves 0.1 ETH. Three unanswered spins aged ten minutes block new spins until recovery. See [refunds and outage recovery](docs/ARCHITECTURE.md#sepolia-refunds-and-outage-recovery). See [Sepolia randomness](docs/ARCHITECTURE.md#sepolia-randomness) for gas and billing details.
 
 1. Call `RotaVault.deposit()` with test ETH. Sending 0.35 ETH buys three ALEA and returns 0.05 ETH.
 2. Approve the **wheel** to spend up to the number of tickets you intend to play. A direct token transfer to a game contract can strand credits.
 3. Call `spin()` once per ticket. Save the transaction hash and the spin ID from `SpinRequested`.
-4. Watch for `SpinSettled`. If no valid Sepolia callback arrives strictly before 24 hours, call `claimRefund(spinId)` for 0.1 ETH. Late results are ignored. A timely stored result remains eligible for delivery after the deadline. A successful spin transaction only confirms the request. The event reports the prize credited by the vault.
+4. Watch for `SpinSettled`. If no valid Sepolia callback arrives strictly before 24 hours, call `claimRefund(spinId)` for 0.1 ETH. Late results are ignored. A timely stored result remains eligible for delivery after the deadline. A successful spin transaction only confirms the request. Only `SpinSettled` reports the prize credited by the vault.
 5. Call `claim()` at any time after a positive award. A partial payment leaves the balance available for another claim when liquidity returns.
 
 ## License

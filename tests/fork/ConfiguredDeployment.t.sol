@@ -31,7 +31,7 @@ contract ConfiguredDeploymentTest is Test {
         SepoliaVRF adapter = SepoliaVRF(address(vault.wheel().provider()));
         assertEq(consumers[consumers.length - 1], address(adapter));
         assertEq(adapter.subscriptionBalance(), balance);
-        assertGe(balance, adapter.MIN_SUBSCRIPTION_BALANCE());
+        assertGe(balance, adapter.minSubscriptionBalance());
 
         vm.deal(owner, 1 ether);
         vm.prank(owner);

@@ -37,7 +37,7 @@ contract DeployRotaVault is Script {
         if (!local) {
             (, uint96 nativeBalance,, address owner,) = coordinator.getSubscription(subId);
             if (owner != sender) revert NotSubscriptionOwner();
-            if (nativeBalance < NetworkConfig.MIN_SUBSCRIPTION_BALANCE) revert UnfundedSubscription();
+            if (nativeBalance < NetworkConfig.INITIAL_SUBSCRIPTION_BALANCE) revert UnfundedSubscription();
         }
 
         vm.startBroadcast(sender);

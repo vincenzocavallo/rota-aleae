@@ -17,6 +17,9 @@ contract RotaVault is ReentrancyGuard, Pausable, OracleGuard {
     SepoliaVRF private adapter;
     uint256 public refundPool;
     uint256 public reservedRefunds;
+    /// @notice Unsettled spins, including deferred deliveries, until settlement or refund.
+    uint256 public openSpins;
+    event Withdrawn(address indexed admin, uint256 amount);
 
     error RefundUnavailable();
     error InsufficientRefundPool();
@@ -130,6 +133,7 @@ contract RotaVault is ReentrancyGuard, Pausable, OracleGuard {
         uint256 deadline = waiting[id].deadline;
         if (pendingPlayer[id] != msg.sender || deadline == 0 || block.timestamp < deadline) revert RefundUnavailable();
         delete pendingPlayer[id];
+        --openSpins;
         // Paying a refund is not evidence that the oracle recovered.
         reservedRefunds -= TOKEN_PRICE;
         refundPool -= TOKEN_PRICE;
@@ -160,6 +164,17 @@ contract RotaVault is ReentrancyGuard, Pausable, OracleGuard {
     }
 
     // Withdrawals
+
+    /// @notice Sweep all free vault ETH while paused. Keep funded prizes and pending exposure.
+    function withdrawAll() external nonReentrant onlyAdmin whenPaused {
+        uint256 retained = Math.min(availablePool, totalClaimable + openSpins * (TOKEN_PRICE * 10));
+        uint256 amount = address(this).balance - retained - reservedRefunds;
+        availablePool = retained;
+        refundPool = reservedRefunds;
+        adminFees = 0;
+        emit Withdrawn(msg.sender, amount);
+        _payCaller(amount);
+    }
 
     /// @notice Pay up to the available prize pool and retain unpaid winnings.
     /// @dev The caller must accept ETH. A failed transfer preserves the full credit.
@@ -228,6 +243,7 @@ contract RotaVault is ReentrancyGuard, Pausable, OracleGuard {
             reservedRefunds += TOKEN_PRICE;
         }
         pendingPlayer[id] = player;
+        ++openSpins;
         token.burnForSpin(player, msg.sender);
     }
 
@@ -240,6 +256,7 @@ contract RotaVault is ReentrancyGuard, Pausable, OracleGuard {
         if (player == address(0)) revert UnknownRequest();
         if (prize > TOKEN_PRICE * 10) revert InvalidPrize();
         delete pendingPlayer[id];
+        --openSpins;
         claimableBalance[player] += prize;
         totalClaimable += prize;
         emit PrizeCredited(id, player, prize);

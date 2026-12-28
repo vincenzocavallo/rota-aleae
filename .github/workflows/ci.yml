@@ -25,3 +25,5 @@ jobs:
         run: forge build
       - name: Run local tests
         run: forge test --no-match-path 'tests/fork/*' -vv
+      - name: Exercise Sepolia callbacks with Amsterdam gas accounting
+        run: forge test --hardfork amsterdam --isolate --match-contract SepoliaVRFTest -vv

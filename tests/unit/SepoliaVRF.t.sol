@@ -15,6 +15,32 @@ import {SepoliaVRF} from "../../contracts/SepoliaVRF.sol";
 /// @dev Exercise the actual consumer ABI without a funded subscription.
 contract CoordinatorStub {
     uint256 private sequence;
+    uint32 public maximum;
+    uint16 public minimumConfirmations;
+    uint16 public lastConfirmations;
+    bytes32 public retiredLane;
+
+    function setMinimumConfirmations(uint16 value) external {
+        minimumConfirmations = value;
+    }
+
+    function retire(bytes32 lane) external {
+        retiredLane = lane;
+    }
+    mapping(uint256 => uint32) public budgets;
+
+    function setMaximum(uint32 limit) external {
+        maximum = limit;
+    }
+
+    function s_config() external view returns (uint16, uint32) {
+        return (minimumConfirmations, maximum);
+    }
+
+    function s_provingKeys(bytes32 lane) external view returns (bool, uint64) {
+        return (lane != 0 && lane != retiredLane, 500 gwei);
+    }
+
     bool public offline;
     uint96 private nativeBalance;
 
@@ -41,17 +67,20 @@ contract CoordinatorStub {
 
     function requestRandomWords(VRFV2PlusClient.RandomWordsRequest calldata req) external returns (uint256) {
         require(!offline);
-        require(req.subId == 42 && req.numWords == 1 && req.requestConfirmations == 3);
-        require(req.callbackGasLimit == 300000);
-        require(req.keyHash == 0x787d74caea10b2b357790d5b5247c2f63d1d91572a9846f780606e4d953677ae);
+        require(req.subId == 42 && req.numWords == 1 && req.requestConfirmations >= minimumConfirmations);
+        lastConfirmations = req.requestConfirmations;
+        require(req.callbackGasLimit == maximum);
+        require(req.keyHash == SepoliaVRF(msg.sender).keyHash());
         require(keccak256(req.extraArgs) == keccak256(abi.encodeWithSignature("VRF ExtraArgsV1", true)));
-        return 100 + ++sequence;
+        uint256 id = 100 + ++sequence;
+        budgets[id] = req.callbackGasLimit;
+        return id;
     }
 
     function respond(SepoliaVRF consumer, uint256 id, uint256 word) external {
         uint256[] memory words = new uint256[](1);
         words[0] = word;
-        consumer.rawFulfillRandomWords{gas: 300000}(id, words);
+        consumer.rawFulfillRandomWords{gas: budgets[id] == 0 ? maximum : budgets[id]}(id, words);
     }
 }
 
@@ -64,6 +93,7 @@ contract SepoliaVRFTest is Test {
     function setUp() public {
         vm.chainId(NetworkConfig.SEPOLIA);
         vm.etch(address(COORDINATOR), address(new CoordinatorStub()).code);
+        COORDINATOR.setMaximum(2_500_000);
         COORDINATOR.setBalance(1 ether);
         vault = new RotaVault(address(this));
         wheel = vault.enableSepoliaWheel(42);
@@ -77,6 +107,175 @@ contract SepoliaVRFTest is Test {
         vault.fillRefundPool{value: 0.4 ether}();
         vault.deposit{value: 0.4 ether}();
         vault.token().approve(address(wheel), 6);
+    }
+
+    function testMinimumConfirmationsFollowCoordinatorWithoutDroppingBelowThree() public {
+        COORDINATOR.setMinimumConfirmations(1);
+        wheel.spin();
+        assertEq(COORDINATOR.lastConfirmations(), 3);
+        COORDINATOR.setMinimumConfirmations(7);
+        wheel.spin();
+        assertEq(COORDINATOR.lastConfirmations(), 7);
+        vault.testOracle();
+        assertEq(COORDINATOR.lastConfirmations(), 7);
+    }
+
+    function testRetiredLaneRestoresTicketUntilAdminUpdatesIt() public {
+        COORDINATOR.retire(consumer.keyHash());
+        vm.expectRevert(SepoliaVRF.InvalidConfiguration.selector);
+        wheel.spin();
+        _assertTicketsIntact();
+        assertEq(vault.openSpins(), 0);
+        assertEq(vault.reservedRefunds(), 0);
+        vm.expectRevert(SepoliaVRF.InvalidConfiguration.selector);
+        vault.testOracle();
+        consumer.configureBilling(bytes32(uint256(456)), consumer.minSubscriptionBalance());
+        assertEq(wheel.spin(), 1);
+    }
+
+    function testReducedBudgetJackpotIsDeliveredOrRecoverable() public {
+        COORDINATOR.setMaximum(300_000);
+        vault.fill{value: 1 ether}();
+        wheel.spin();
+        vm.cool(address(vault));
+        vm.cool(address(wheel));
+        vm.cool(address(consumer));
+        COORDINATOR.respond(consumer, 101, 999);
+        (uint256 spinId, uint256 word, bool ready) = consumer.requests(101);
+        if (ready) {
+            assertEq(spinId, 1);
+            assertEq(word, 999);
+            assertEq(vault.reservedRefunds(), 0);
+            vm.prank(address(987));
+            consumer.deliver(101);
+        }
+        assertEq(vault.openSpins(), 0);
+        assertEq(vault.claimableBalance(address(this)), 1 ether);
+        uint256 beforeBalance = address(this).balance;
+        vault.claim();
+        assertEq(address(this).balance, beforeBalance + 1 ether);
+        assertEq(vault.totalClaimable(), 0);
+        vm.expectRevert(SepoliaVRF.NotReady.selector);
+        consumer.deliver(101);
+    }
+
+    function testRequestUsesLiveMaximumAndRetainsIssuedBudget() public {
+        assertEq(consumer.callbackGasLimit(), 2_500_000);
+        wheel.spin();
+        COORDINATOR.setMaximum(1_750_000);
+        wheel.spin();
+        assertEq(COORDINATOR.budgets(101), 2_500_000);
+        assertEq(COORDINATOR.budgets(102), 1_750_000);
+        assertEq(COORDINATOR.budgets(vault.testOracle()), 1_750_000);
+        COORDINATOR.respond(consumer, 102, 999);
+        COORDINATOR.respond(consumer, 101, 51);
+        assertEq(vault.openSpins(), 0);
+        assertEq(vault.totalClaimable(), 1 ether);
+    }
+
+    function testInvalidCoordinatorLimitRollsBackReservation() public {
+        COORDINATOR.setMaximum(0);
+        vm.expectRevert(SepoliaVRF.InvalidConfiguration.selector);
+        wheel.spin();
+        _assertTicketsIntact();
+        assertEq(vault.openSpins(), 0);
+        assertEq(vault.reservedRefunds(), 0);
+    }
+
+    function testBillingCanOnlyUseRegisteredLaneAndAdmin() public {
+        bytes32 lane = bytes32(uint256(123));
+        vm.expectRevert(SepoliaVRF.OnlyAdmin.selector);
+        vm.prank(address(111));
+        consumer.configureBilling(lane, 1 ether);
+        vm.expectRevert(SepoliaVRF.InvalidConfiguration.selector);
+        consumer.configureBilling(bytes32(0), 1 ether);
+        vm.expectRevert(SepoliaVRF.InvalidConfiguration.selector);
+        consumer.configureBilling(lane, 0);
+        consumer.configureBilling(lane, 2 ether);
+        assertEq(consumer.keyHash(), lane);
+        vm.expectRevert(abi.encodeWithSelector(SepoliaVRF.InsufficientSubscriptionBalance.selector, 1 ether));
+        wheel.spin();
+        _assertTicketsIntact();
+        consumer.configureBilling(lane, 0.1 ether);
+        wheel.spin();
+    }
+
+    function testDeliveryExhaustsGasButWordRemainsRecoverable() public {
+        wheel.spin();
+        bytes memory code = address(wheel).code;
+        // INVALID consumes the entire subcall budget, unlike an immediate revert.
+        vm.etch(address(wheel), hex"fe");
+        COORDINATOR.respond(consumer, 101, 999);
+        vm.etch(address(wheel), code);
+        (uint256 spinId, uint256 word, bool ready) = consumer.requests(101);
+        assertTrue(ready);
+        assertEq(spinId, 1);
+        assertEq(word, 999);
+        assertEq(vault.openSpins(), 1);
+        assertEq(vault.reservedRefunds(), 0);
+        vault.stop();
+        vault.withdrawAll();
+        assertEq(vault.availablePool(), 0.18 ether);
+        consumer.deliver(101);
+        assertEq(vault.openSpins(), 0);
+        assertEq(vault.totalClaimable(), 1 ether);
+    }
+
+    function testWithdrawAllRequiresPausedAdminAndIncludesSurplus() public {
+        vault.fill{value: 2 ether}();
+        vm.deal(address(vault), address(vault).balance + 1 ether);
+        vm.expectRevert(Pausable.ExpectedPause.selector);
+        vault.withdrawAll();
+        vault.stop();
+        vm.prank(address(111));
+        vm.expectRevert(RotaVault.Unauthorized.selector);
+        vault.withdrawAll();
+        uint256 before = address(this).balance;
+        vault.withdrawAll();
+        assertEq(address(this).balance - before, 3.4 ether);
+        assertEq(address(vault).balance, 0);
+        assertEq(vault.availablePool(), 0);
+        assertEq(vault.refundPool(), 0);
+        assertEq(vault.adminFees(), 0);
+        assertEq(vault.token().totalSupply(), 2);
+        vm.expectRevert(RotaVault.NothingToClaim.selector);
+        vault.withdrawAll();
+    }
+
+    function testWithdrawRespectsPrizesOpenSpinsAndExpiredRefunds() public {
+        vault.fill{value: 2 ether}();
+        wheel.spin();
+        wheel.spin();
+        COORDINATOR.respond(consumer, 101, 570);
+        vault.stop();
+        vault.withdrawAll();
+        assertEq(vault.availablePool(), 1.2 ether);
+        assertEq(vault.refundPool(), 0.1 ether);
+        assertEq(vault.reservedRefunds(), 0.1 ether);
+        vault.claim();
+        vm.warp(vault.refundDeadline(2));
+        vault.claimRefund(2);
+        assertEq(vault.openSpins(), 0);
+        vault.withdrawAll();
+        assertEq(address(vault).balance, 0);
+    }
+
+    function testRejectedAdminTransferRollsBackAllLedgers() public {
+        RejectRefund admin = new RejectRefund();
+        RotaVault other = new RotaVault(address(admin));
+        other.deposit{value: 0.1 ether}();
+        vm.deal(address(admin), 1 ether);
+        vm.startPrank(address(admin));
+        other.enableSepoliaWheel(42);
+        other.fillRefundPool{value: 1 ether}();
+        other.stop();
+        vm.expectRevert(RotaVault.PaymentFailed.selector);
+        other.withdrawAll();
+        vm.stopPrank();
+        assertEq(other.availablePool(), 0.09 ether);
+        assertEq(other.adminFees(), 0.01 ether);
+        assertEq(other.refundPool(), 1 ether);
+        assertEq(address(other).balance, 1.1 ether);
     }
 
     function testRefundDeadlineAndLateJackpots() public {
@@ -347,7 +546,7 @@ contract SepoliaVRFTest is Test {
     }
 
     function testSubscriptionThresholdAndRefill() public {
-        uint96 minimum = consumer.MIN_SUBSCRIPTION_BALANCE();
+        uint96 minimum = consumer.minSubscriptionBalance();
         assertEq(minimum, 0.31 ether);
         COORDINATOR.setBalance(0);
         vm.expectRevert(abi.encodeWithSelector(SepoliaVRF.InsufficientSubscriptionBalance.selector, 0));
