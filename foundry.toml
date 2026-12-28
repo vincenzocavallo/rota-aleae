@@ -1,0 +1,16 @@
+[profile.default]
+src = "contracts"
+test = "tests"
+script = "scripts"
+out = "out"
+libs = ["lib"]
+solc_version = "0.8.20"
+
+[rpc_endpoints]
+anvil = "http://127.0.0.1:8545"
+sepolia = "${SEPOLIA_RPC_URL}"
+
+[invariant]
+runs = 128
+depth = 64
+fail_on_revert = true

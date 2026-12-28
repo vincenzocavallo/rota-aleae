@@ -1,0 +1,27 @@
+name: Foundry CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.11.0
+      - name: Check formatting
+        run: forge fmt --check
+      - name: Build contracts
+        run: forge build
+      - name: Run local tests
+        run: forge test --no-match-path 'tests/fork/*' -vv

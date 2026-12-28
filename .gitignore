@@ -1,0 +1,36 @@
+# Foundry
+/cache/
+/out/
+/broadcast/
+/snapshots/*.tmp
+.logs/
+*.log
+
+# Private configuration and keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.secret
+UTC--*
+/keystore/
+/keystores/
+
+# Coverage reports
+/coverage/
+/lcov.info
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# macOS and IDE settings
+.DS_Store
+.vscode/
+.idea/

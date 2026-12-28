@@ -1,0 +1,139 @@
+# Rota Aleae
+
+![Solidity 0.8.20](https://img.shields.io/badge/Solidity-0.8.20-364153)
+![Ethereum Sepolia](https://img.shields.io/badge/Ethereum-Sepolia-5266C7)
+![Chainlink VRF v2.5](https://img.shields.io/badge/Chainlink-VRF%20v2.5-2454CB)
+![ERC-20 ALEA](https://img.shields.io/badge/ERC--20-ALEA-167D65)
+
+This repository contains the Solidity smart contracts, deployment scripts and Foundry test suite for Rota Aleae.
+
+[Documentation](#documentation) · [Project structure](#project-structure) · [Setup](#setup) · [Tests](#tests) · [Deployment](#deployment) · [Contract usage](#contract-usage)
+
+## What is Rota Aleae?
+
+Rota Aleae is a prize wheel for Ethereum test networks. Players buy transferable ERC-20 tickets for 0.1 ETH each. Each ticket contributes 0.09 ETH to the prize pool and 0.01 ETH to admin fees. Each spin burns one ALEA and requests a random word. On Sepolia, Chainlink VRF v2.5 supplies the word. The wheel maps it to a prize between 0 and 1 ETH.
+
+The theoretical return is 88% in credited prizes. For every 100 spins, tickets contribute 9 ETH to the pool and expected prizes total 8.8 ETH. Actual prizes can exceed available liquidity.
+
+The vault credits winnings when the result arrives. Players can collect multiple awards in one claim. If the pool cannot cover a claim, the vault pays what it can and keeps the remaining balance on record.
+
+## Documentation
+
+- [Architecture and permissions](docs/ARCHITECTURE.md#deployment-and-authority)
+- [Spin lifecycle and contract interactions](docs/ARCHITECTURE.md#spin-lifecycle)
+- [Prize distribution and expected return](docs/ARCHITECTURE.md#prize-distribution-and-expected-return)
+- [Accounting and partial claims](docs/ARCHITECTURE.md#accounting)
+- [Pending transactions and oracle recovery](docs/ARCHITECTURE.md#transaction-and-oracle-recovery)
+
+## Project structure
+
+| Directory | Contents |
+| --- | --- |
+| [contracts/](contracts/) | Solidity contracts, network constants and local mocks |
+| [scripts/](scripts/) | Foundry deployment script and Python payout simulation |
+| [tests/](tests/) | Unit, fuzz, invariant and Sepolia fork tests |
+| [docs/](docs/) | Architecture and deployment guides for Anvil and Sepolia |
+| [lib/](lib/) | forge-std and OpenZeppelin submodules and Chainlink VRF sources |
+
+## Core contracts
+
+| Component | Responsibility |
+| --- | --- |
+| [AleaToken](contracts/AleaToken.sol) | Tracks whole ALEA credits and spends the player's allowance for each spin |
+| [RotaVault](contracts/RotaVault.sol) | Issues credits, holds ETH, records winnings and pays claims |
+| [RotaWheel](contracts/RotaWheel.sol) | Requests outcomes and maps them to fixed prizes |
+| [SepoliaVRF](contracts/SepoliaVRF.sol) | Requests one random word per spin and delivers it to the wheel |
+
+## Getting started
+
+### Requirements
+
+- Git with submodule support
+- Foundry with Forge, Cast and Anvil. The [CI workflow](.github/workflows/ci.yml) uses v1.11.0.
+- Python 3 only for the optional payout simulation
+
+### Setup
+
+After cloning the repository, run these commands from its root.
+
+```sh
+git submodule update --init --recursive
+forge build
+```
+
+The project uses Solidity 0.8.20. Git submodules pin OpenZeppelin Contracts v5.0.2 and forge-std v1.18.0. The required [Chainlink sources](lib/chainlink-contracts/README.md) are included in the repository.
+
+Local tests require no wallet, running node or `.env` file. Once the dependencies and compiler are installed, they work offline.
+
+## Tests
+
+### Local tests
+
+Run the same formatting and test checks as CI.
+
+```sh
+forge fmt --check
+forge test --no-match-path 'tests/fork/*' -vv
+```
+
+### Test suites
+
+| Suite | Coverage | Run separately |
+| --- | --- | --- |
+| [Unit and fuzz](tests/unit/) | Purchases, allowances, prize boundaries, callbacks and claims | `forge test --match-path 'tests/unit/*' -vv` |
+| [Invariants](tests/invariant/) | Token supply, balances, fees and outstanding winnings across sequences of operations | `forge test --match-path 'tests/invariant/*' -vv` |
+| [Sepolia fork](tests/fork/) | Deployment, consumer registration and request acceptance | `forge test --match-path 'tests/fork/*' -vv` |
+
+### Sepolia fork tests
+
+Create a local configuration file if you do not already have one.
+
+```sh
+cp -n .env.example .env
+```
+
+Set `SEPOLIA_RPC_URL` to enable the fork tests. The configured deployment test also requires `VRF_SUBSCRIPTION_ID` for a subscription funded with Sepolia ETH. Tests skip when their required configuration is absent.
+
+Run the full suite, including forks, with the following command.
+
+```sh
+forge test -vv
+```
+
+Fork tests run against isolated state and send no transactions to Sepolia. Live callback delivery and billing require separate verification.
+
+### Coverage and contract sizes
+
+```sh
+forge coverage --no-match-path 'tests/fork/*' --exclude-tests --report summary
+forge build --sizes
+```
+
+### Payout simulation
+
+```sh
+python3 scripts/simulate.py
+```
+
+The [simulation](scripts/simulate.py) uses a fixed seed and one account claiming after each spin. It illustrates how payout variance affects liquidity.
+
+## Deployment
+
+The [deployment script](scripts/DeployRotaVault.s.sol) supports two networks.
+
+| Network | Chain ID | Randomness | Guide |
+| --- | ---: | --- | --- |
+| Anvil | 31337 | Operator-selected test results | [Deploy locally and reproduce a partial claim](docs/ANVIL.md) |
+| Ethereum Sepolia | 11155111 | Chainlink VRF v2.5 | [Configure, simulate, deploy and verify](docs/SEPOLIA.md) |
+
+## Contract usage
+
+1. Call `RotaVault.deposit()` with test ETH. Sending 0.35 ETH buys three ALEA and returns 0.05 ETH.
+2. Approve the **wheel** to spend up to the number of tickets you intend to play. A direct token transfer to a game contract can strand credits.
+3. Call `spin()` once per ticket. Save the transaction hash and the spin ID from `SpinRequested`.
+4. Wait for `SpinSettled`. A successful spin transaction only confirms the request. The event reports the prize credited by the vault.
+5. Call `claim()` at any time after a positive award. A partial payment leaves the balance available for another claim when liquidity returns.
+
+## License
+
+[MIT](LICENSE). Dependencies retain their respective licenses.
