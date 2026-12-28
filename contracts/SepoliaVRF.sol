@@ -9,6 +9,10 @@ import {IRandomness, RotaWheel} from "./RotaWheel.sol";
 address constant SEPOLIA_COORDINATOR = 0x9DdfaCa8183c41ad55329BdeeD9F6A8d53168B1B;
 
 interface IWheelRegistry {
+    function recordResponse(uint256 id) external returns (bool);
+    function confirmProbe() external;
+    function isOracleHealthy() external view returns (bool);
+    function ORACLE_DELAY() external view returns (uint256);
     function wheel() external view returns (RotaWheel);
 }
 
@@ -16,6 +20,7 @@ interface IWheelRegistry {
 /// @notice Sepolia ETH-funded VRF v2.5 adapter deployed by the Sepolia vault.
 contract SepoliaVRF is VRFConsumerBaseV2Plus, IRandomness {
     bytes32 public constant KEY_HASH = 0x787d74caea10b2b357790d5b5247c2f63d1d91572a9846f780606e4d953677ae;
+    uint96 public constant MIN_SUBSCRIPTION_BALANCE = NetworkConfig.MIN_SUBSCRIPTION_BALANCE;
     uint32 public constant CALLBACK_GAS = 300_000;
     uint16 public constant CONFIRMATIONS = 3;
 
@@ -31,7 +36,17 @@ contract SepoliaVRF is VRFConsumerBaseV2Plus, IRandomness {
     /// @notice Coordinator request ID to spin and delivery state. Cleared on success.
     mapping(uint256 requestId => Request) public requests;
 
+    uint256 public probeId;
+    uint256 public probeDeadline;
+    bool private recoveryProbe;
+    error OnlyVault();
+    error ProbePending();
+    event ProbeRequested(uint256 indexed requestId);
+    event ProbeAnswered(uint256 indexed requestId, bool timely);
+    event ExpiredResponse(uint256 indexed requestId, uint256 indexed spinId);
+
     error InvalidConfiguration();
+    error InsufficientSubscriptionBalance(uint96 balance);
     error OnlyWheel();
     error NotReady();
     error DuplicateRequest(uint256 requestId);
@@ -51,12 +66,38 @@ contract SepoliaVRF is VRFConsumerBaseV2Plus, IRandomness {
         subscriptionId = subId;
     }
 
+    /// @notice Current native subscription balance in wei. Coordinator read failures propagate.
+    function subscriptionBalance() public view returns (uint96) {
+        // Native billing only uses the second field of the subscription tuple.
+        // forge-lint: disable-next-line(unused-return)
+        (, uint96 nativeBalance,,,) = s_vrfCoordinator.getSubscription(subscriptionId);
+        return nativeBalance;
+    }
+
     /// @notice Request one random word for the registered wheel.
     /// @param spinId Wheel ID to credit when the result arrives.
     /// @dev Spin IDs start at one. Zero marks an unknown or completed request.
     function request(uint256 spinId) external override {
         if (msg.sender != address(vault.wheel())) revert OnlyWheel();
-        uint256 requestId = s_vrfCoordinator.requestRandomWords(
+        uint256 requestId = _requestWord();
+        requests[requestId].spinId = spinId;
+        emit Requested(requestId, spinId);
+    }
+
+    function probe() external returns (uint256) {
+        if (msg.sender != address(vault)) revert OnlyVault();
+        if (block.timestamp < probeDeadline) revert ProbePending();
+        recoveryProbe = !vault.isOracleHealthy();
+        probeId = _requestWord();
+        probeDeadline = block.timestamp + vault.ORACLE_DELAY();
+        emit ProbeRequested(probeId);
+        return probeId;
+    }
+
+    function _requestWord() private returns (uint256 requestId) {
+        uint96 balance = subscriptionBalance();
+        if (balance < MIN_SUBSCRIPTION_BALANCE) revert InsufficientSubscriptionBalance(balance);
+        requestId = s_vrfCoordinator.requestRandomWords(
             VRFV2PlusClient.RandomWordsRequest({
                 keyHash: KEY_HASH,
                 subId: subscriptionId,
@@ -66,15 +107,29 @@ contract SepoliaVRF is VRFConsumerBaseV2Plus, IRandomness {
                 extraArgs: VRFV2PlusClient._argsToBytes(VRFV2PlusClient.ExtraArgsV1({nativePayment: true}))
             })
         );
-        if (requests[requestId].spinId != 0) revert DuplicateRequest(requestId);
-        requests[requestId].spinId = spinId;
-        emit Requested(requestId, spinId);
+        if (requestId == 0 || requestId == probeId || requests[requestId].spinId != 0) {
+            revert DuplicateRequest(requestId);
+        }
     }
 
     /// @dev The base contract authenticates the coordinator. Keep the first word even if settlement fails.
     function fulfillRandomWords(uint256 requestId, uint256[] calldata words) internal override {
+        if (words.length != 1) return;
+        if (requestId != 0 && requestId == probeId) {
+            bool timely = block.timestamp < probeDeadline;
+            delete probeId;
+            delete probeDeadline;
+            if (timely && recoveryProbe && !vault.isOracleHealthy()) vault.confirmProbe();
+            emit ProbeAnswered(requestId, timely);
+            return;
+        }
         Request storage pending = requests[requestId];
-        if (pending.spinId == 0 || pending.ready || words.length != 1) return;
+        if (pending.spinId == 0 || pending.ready) return;
+        if (!vault.recordResponse(pending.spinId)) {
+            emit ExpiredResponse(requestId, pending.spinId);
+            delete requests[requestId];
+            return;
+        }
         pending.word = words[0];
         pending.ready = true;
 

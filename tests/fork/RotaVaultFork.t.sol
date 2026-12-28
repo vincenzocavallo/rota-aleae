@@ -27,6 +27,8 @@ contract RotaVaultForkTest is Test {
         address consumer = address(vault.wheel().provider());
         (,,,, address[] memory consumers) = coordinator.getSubscription(subId);
         assertEq(consumers[0], consumer);
+        vm.deal(address(this), 1 ether);
+        vault.fillRefundPool{value: 0.2 ether}();
         // A deterministic deployment address can already hold ETH on the fork.
         uint256 initialBalance = address(vault).balance;
         address user = makeAddr("fork user"); // Create a simulated user

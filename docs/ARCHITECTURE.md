@@ -8,7 +8,7 @@ The [deployment script](../scripts/DeployRotaVault.s.sol) accepts chain IDs 3133
 | --- | --- |
 | Player | Buy or transfer whole credits, approve the wheel, spin and claim personal ETH credits |
 | Vault | Deploy the token, mint credits and burn one credit against a wheel allowance |
-| Immutable admin | Fund the pool, collect accrued fees and enable the network-specific wheel once |
+| Immutable admin | Stop or resume play, fund the pool, collect accrued fees and enable the network-specific wheel once |
 | Registered wheel | Open spins and credit fixed prizes through the vault |
 | Sepolia subscription owner | Fund the subscription and register the adapter as a consumer |
 | Mock operator | Choose the result and delivery order of local requests |
@@ -17,12 +17,14 @@ The script sender is the vault admin and either the local mock operator or the S
 
 ## Contracts and trust boundaries
 
-The deployer creates `RotaVault`, which deploys `AleaToken`. Registering the wheel also fixes its provider. The deployment script creates the mock only on Anvil. On Sepolia the vault deploys its own adapter, and the subscription owner registers it with Chainlink. The contracts have no upgrade proxy, pause switch or admin transfer function.
+The deployer creates `RotaVault`, which deploys `AleaToken`. Registering the wheel also fixes its provider. The deployment script creates the mock only on Anvil. On Sepolia the vault deploys its own adapter, and the subscription owner registers it with Chainlink. The contracts have no upgrade proxy or admin transfer function.
+
+The vault starts active. Only the immutable admin can call `stop()` or `resume()`. OpenZeppelin Pausable exposes `paused()` and emits `Paused` and `Unpaused`. Only `deposit()` and `openSpin()` check this flag. ALEA transfers and approvals, callbacks, settlement, `deliver()`, claims, fee withdrawals and pool fills remain available during a pause. A pause never cancels or refunds pending spins.
 
 | Read or event | Interpretation |
 | --- | --- |
 | `token.allowance(player, wheel)` | Remaining authorized credits. A finite authorization falls by one on each successful spin request. |
-| `pendingPlayer(spinId)` | A nonzero address is waiting for settlement. Zero can mean either unknown or already settled. |
+| `pendingPlayer(spinId)` | A nonzero address identifies the player awaiting settlement or eligible for an expired spin refund. Zero includes settled, refunded and unknown IDs. |
 | `Requested(requestId, spinId)` on the adapter | Links the coordinator ID to the game ID. Use the coordinator ID for `deliver`. |
 | `SpinSettled(spinId, player, sector, prize)` | The wheel reports the credited prize in wei. No payment is made at this step. |
 | `Claimed(player, amount)` | Amount paid by a successful claim. Use the remaining balance to detect partial payment. |
@@ -41,7 +43,7 @@ The vault uses integer wei. A purchase requires at least 0.1 ETH. Each whole 0.1
 
 ## Credits and payments
 
-The funded ledger satisfies `availablePool + adminFees <= address(vault).balance`. Forced ETH can create an unallocated surplus. Outstanding winnings are a separate liability. The sum of all `claimableBalance` entries equals `totalClaimable` and may exceed the pool.
+The funded ledger satisfies `availablePool + adminFees + refundPool <= address(vault).balance`. Forced ETH can create an unallocated surplus. Outstanding winnings are a separate liability. The sum of all `claimableBalance` entries equals `totalClaimable` and may exceed the pool.
 
 The 1 ETH cap applies per spin. Accumulated winnings can exceed it. Each claim pays the smaller of the player's accumulated winnings and the current pool. The vault deducts the payment from the player, total outstanding winnings and pool before sending ETH. A failed transfer rolls back all three changes. Claims with no winnings revert with `NothingToClaim`. A positive credit against an empty pool reverts with `EmptyPool`. Both claims and deposits use a reentrancy guard. Admin fees remain separate.
 
@@ -77,7 +79,7 @@ The provider is `MockRandomness` on Anvil or `SepoliaVRF` on Sepolia. The wheel 
 
 ### Settlement rules
 
-1. Approve the wheel for at least one ALEA and call `spin()`. The vault records `pendingPlayer(id)` and burns one approved credit regardless of liquidity. A failed provider request reverts the entire spin.
+1. Approve the wheel for at least one ALEA and call `spin()`. The vault records `pendingPlayer(id)` and burns one approved credit regardless of prize liquidity, subject to Sepolia refund coverage. A failed provider request reverts the entire spin.
 2. Only the provider may deliver a result. The wheel maps the word to a fixed prize. The vault checks the 10x cap, removes the pending entry and credits the full amount once. Requests may settle out of order.
 3. Read `claimableBalance(player)` for total winnings and `availablePool()` for shared liquidity. Neither reading guarantees execution order. The player calls `claim()` to collect.
 
@@ -85,9 +87,23 @@ The provider is `MockRandomness` on Anvil or `SepoliaVRF` on Sepolia. The wheel 
 
 The [adapter](../contracts/SepoliaVRF.sol) inherits VRFConsumerBaseV2Plus from [Chainlink Contracts 1.4.0](../lib/chainlink-contracts/README.md). It uses the [Sepolia coordinator and 500 gwei lane](https://docs.chain.link/vrf/v2-5/supported-networks), three confirmations, one word and a callback gas limit of 300,000. Subscription billing uses native Sepolia ETH. The consumer owner is the vault, which exposes no coordinator override. The coordinator retains its upstream migration capability.
 
+The deployment script and each new request require at least `MIN_SUBSCRIPTION_BALANCE` (0.31 Sepolia ETH). The adapter reads the native field of the current coordinator's `getSubscription()` via `subscriptionBalance()`. LINK does not count. A failed read or insufficient balance reverts the entire spin, restoring the ticket, allowance and spin counter. Purchases remain available unless manually paused. A top-up takes effect on the next request and cannot clear a manual pause. Anvil uses no subscription.
+
+The fixed reserve estimate uses (300,000 callback gas + 200,000 estimated verification gas) × 500 gwei × 1.24 for a 24% native premium. Actual charges vary. This check neither reserves funds for outstanding requests nor limits their number. Fulfillment remains unguaranteed.
+
 Only the registered wheel may request a word. The adapter associates each coordinator request ID with one spin ID, so responses may arrive out of order. The base consumer authenticates the coordinator. The callback stores the first word and attempts settlement with a bounded gas budget. If game execution reverts, the stored word remains available through `deliver(requestId)`. A successful delivery clears the request. Replays, unknown IDs and malformed responses cannot overwrite a recorded result.
 
-A rejected request rolls back the ticket burn. A request accepted but never delivered remains pending. Retry only works after the callback has stored the result. There is no cancellation or reroll. Monitor subscription funding and callback events. See [VRF security considerations](https://docs.chain.link/vrf/v2-5/security).
+### Sepolia refunds and outage recovery
+
+The admin funds a dedicated vault balance with `fillRefundPool()` after Sepolia wheel registration. No fees or prize funds are diverted. There is no admin withdrawal from this fund. Each accepted spin reserves 0.1 ETH. The free balance is `refundPool() - reservedRefunds()`. A failed spin rolls back the reservation, ticket burn and allowance change. Purchases remain possible during an automatic spin block. Anvil keeps its mock behavior without reservations or expiry.
+
+The first authenticated single-word callback must reach the adapter **before** the spin block timestamp plus 24 hours. Timely receipt releases the reservation and clears the deadline before trying settlement. If delivery fails, the stored word remains valid indefinitely through `deliver(requestId)`. At or after the deadline the adapter ignores any late outcome, including a jackpot, even if the player has yet to claim. The original player can call `claimRefund(spinId)` once, including while paused. A rejected ETH transfer restores the claim. Expiry requires no keeper. Payment requires a transaction and has no time limit.
+
+For refund eligibility require a nonzero `pendingPlayer(id)`, a nonzero `refundDeadline(id)` and a block timestamp at least equal to that deadline. A historical deadline can remain after payment. Expiry cannot be overridden. The Coordinator request is never cancelled or repeated and may still incur charges. This testnet design discards late randomness against [Chainlink guidance](https://docs.chain.link/vrf/v2-5/security). Selective delays around the cutoff could bias outcomes. The 88% model describes uniform settled outcomes and excludes timeout refunds.
+
+[OracleGuard](../contracts/OracleGuard.sol) maintains an ordered doubly linked list for the current monitoring period. Checking the third oldest entry and removing an arbitrary timely response both take constant time. Three unanswered spins each at least ten minutes old block new spins. Timely responses can bring this count below three. Expiry, late callbacks and refunds do not prove recovery. The signal reflects observed delays only. It cannot certify service availability.
+
+The admin can call `testOracle()` even while paused or blocked. It uses the same subscription and minimum balance, costs VRF fees, and consumes no ALEA or refund capacity. A probe cannot settle a spin. Only the current probe answered in under ten minutes can reset monitoring, and only if requested during a block that remains active. A timed-out probe may be replaced. A reset excludes previous IDs from the delay check while preserving their prizes, deadlines and reserves. Neither probes nor normal responses clear a manual pause.
 
 ## Transaction and oracle recovery
 
@@ -98,13 +114,13 @@ Keep the chain ID, vault, player, transaction hash, wheel spin ID and VRF reques
 | Wallet rejects the signature | No hash was issued by the wallet. Verify wallet activity before retrying if the RPC response was lost. |
 | Hash known, no receipt | Check the wallet, network, pending nonce and fees. A missing hash on a single node does not prove a dropped transaction. Track a replacement by sender and nonce. Never automatically repeat a purchase or spin. |
 | Receipt failed | The transaction rolled back, including the burn and allowance change for a rejected request. Gas may still be charged. |
-| SpinRequested and Requested, no result | Check the coordinator, the subscription's native balance and callback status. A pending result has no payout yet. Do not reroll. |
+| SpinRequested and Requested, no result | Check the coordinator, the subscription's native balance and callback status. Check the vault refund deadline and player. Do not reroll. |
 | DeliveryDeferred and requests(requestId).ready is true | Anyone can call deliver(requestId) with the VRF request ID. Retry only the stored word. |
-| No stored word and no SpinSettled | Check the original request and callback receipt. A reverted callback cannot be recovered with deliver. There is no automatic refund or guaranteed recovery. |
+| No stored word and no SpinSettled | Check the original request and callback receipt. A reverted callback cannot be recovered with deliver. After expiry the original player can call claimRefund with the wheel spin ID. |
 | SpinSettled with zero prize | The spin completed. Zero is a valid result. No claim is due for that spin. |
 | Claim awaiting confirmation or reverted | Check the receipt and claimableBalance before retrying. No new spin is needed. A partial payment leaves the remainder credited until liquidity returns. |
 
-VRF supplies a random word. Ticket prices and payouts do not read an ETH/USD price feed. Native billing uses Sepolia ETH from the subscription, separate from player gas and vault liquidity. A missing cost estimate is not a zero fee. Verify network, gas conditions, registered consumer and subscription funding before continuing. A positive balance at deployment does not guarantee fulfillment. Fund the existing subscription if needed and monitor the original request. The fork test covers native funding and request acceptance only. A live oracle callback and actual billing still require separate validation.
+VRF supplies a random word. Ticket prices and payouts do not read an ETH/USD price feed. Native billing uses Sepolia ETH from the subscription, separate from player gas and vault liquidity. A missing cost estimate is not a zero fee. Verify network, gas conditions, registered consumer and subscription funding before continuing. Meeting the threshold at deployment does not guarantee fulfillment. Fund the existing subscription if needed and monitor the original request. The fork test covers native funding and request acceptance only. A live oracle callback and actual billing still require separate validation.
 
 References: [Chainlink billing](https://docs.chain.link/vrf/v2-5/billing) and [callback guidance](https://docs.chain.link/vrf/v2-5/security).
 
@@ -127,6 +143,6 @@ On Anvil the mock operator selects the word and may withhold a result indefinite
 
 ## Local verification and deployment scope
 
-Run `forge coverage --no-match-path 'tests/fork/*' --exclude-tests --report summary` for local coverage including the deployment script. For the full suite run `forge test -vv`. With a Sepolia RPC, the first fork test creates and funds a temporary subscription, simulates deployment, registers the adapter and requests a spin. With a configured subscription ID, the second fork test simulates deployment and registration as the recorded owner. These tests use isolated state and do not verify keystore access, live callback delivery or actual billing.
+Run `forge coverage --no-match-path 'tests/fork/*' --exclude-tests --report summary` for local coverage including the deployment script. For the full suite run `forge test -vv`. With a Sepolia RPC, the first fork test creates and funds a temporary subscription, simulates deployment, registers the adapter and requests a spin. With a configured subscription ID, the second fork test simulates deployment and registration as the recorded owner, checks the native balance and requests a diagnostic probe and a player spin, then simulates expiry and refund. These tests use isolated state and do not verify keystore access, live callback delivery or actual billing.
 
 Review Forge warnings on every build. The vault divides by the ticket price before multiplying because it sells whole tickets and refunds change. Its payment paths update the ledger before sending ETH and use the shared reentrancy guard. The minted token is deployed by the vault. Event-order warnings concern wheel creation, spin and settlement calls, and VRF request and delivery calls. Match events by emitting address and ID, never by position alone. Recheck these assumptions if external dependencies change.

@@ -14,7 +14,7 @@ For a new deployment, create a [VRF v2.5 subscription](https://vrf.chain.link/) 
 
 ## 2. Simulate the deployment
 
-The script checks the subscription owner and a nonzero native subscription balance, deploys the vault, enables the wheel and registers the adapter as a consumer. These are separate transactions. Verify chain ID 11155111 and run a simulation first.
+The script checks the subscription owner and a native subscription balance of at least 0.31 Sepolia ETH, deploys the vault, enables the wheel and registers the adapter as a consumer. These are separate transactions. Verify chain ID 11155111 and run a simulation first.
 
 ```sh
 unset ETH_RPC_URL
@@ -53,12 +53,22 @@ If one transaction fails, inspect the receipts before rerunning anything. A depl
 
 ## 4. Validate a live round
 
+After wheel registration the admin must call `fillRefundPool()` with Sepolia ETH. The script leaves this fund empty. For example, 1 ETH covers ten simultaneous unanswered spins. Funds are dedicated to refunds and cannot be withdrawn by the admin. Check `refundPool() - reservedRefunds()` before inviting players.
+
+Run `testOracle()` on the vault as admin. Match the adapter's `ProbeRequested` and `ProbeAnswered` by ID and verify the timely flag. This diagnostic costs subscription funds. A request receipt alone does not demonstrate delivery.
+
 Fund the prize pool with `fill()` from the admin account. Confirm `availablePool()` covers the intended demo. The script does not fund this pool. Separately check the subscription balance and the player's gas balance.
 
 Use the same deposit, approval and spin calls as on Anvil, replacing the local RPC and unlocked account with the Sepolia RPC and a test keystore. Never call the mock on Sepolia. Match the wheel spin ID to the VRF request ID in the adapter's `Requested` event. Wait for `SpinSettled` before reading the new credit. A `DeliveryDeferred` event permits anyone to call `deliver(requestId)` with the VRF ID to settle the stored result. This cannot generate a new word.
 
-Keep the subscription funded independently of `fill()`. A nonzero balance does not guarantee timely fulfillment. See the [architecture](ARCHITECTURE.md#transaction-and-oracle-recovery) for failure handling.
+Keep the subscription funded independently of `fill()`. Meeting the minimum does not guarantee timely fulfillment. See the [architecture](ARCHITECTURE.md#transaction-and-oracle-recovery) for failure handling.
 
 Record the request and settlement blocks, callback success, gas consumption and actual subscription charge. Check a positive claim against the player's outstanding credit and the pool. A zero award is a completed spin. A missing callback is unresolved. Monitor subscription runway, pending request age, deferred deliveries, pool liquidity and outstanding debt.
 
-The contracts have no emergency pause. No live deployment is asserted by this guide.
+Check `paused()` on the vault and compare `subscriptionBalance()` with `MIN_SUBSCRIPTION_BALANCE()` on the adapter before play. If the balance is low, top up the subscription. Also check refund coverage and `isOracleHealthy()` on the vault. Three unanswered spins aged ten minutes block new spins. If timely callbacks do not restore availability, call `testOracle()` during the block and wait for a fresh response within ten minutes. Retry an unanswered probe only after ten minutes. If the coordinator read fails, resolve that error before retrying.
+
+The admin can call `stop()` to suspend purchases and new spins, then `resume()` to reopen them. Continue monitoring callbacks and stored results throughout a pause. Claims and refunds remain available.
+
+For an unanswered spin compare the current block timestamp with `refundDeadline(spinId)`. At or after a nonzero deadline the original pending player can call `claimRefund(spinId)`. A late word is discarded regardless of refund collection. A timely deferred result has a zero deadline and must use `deliver(requestId)`. Review the [selective delay risk and accounting](ARCHITECTURE.md#sepolia-refunds-and-outage-recovery).
+
+No live deployment is asserted by this guide.

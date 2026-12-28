@@ -92,7 +92,7 @@ Create a local configuration file if you do not already have one.
 cp -n .env.example .env
 ```
 
-Set `SEPOLIA_RPC_URL` to enable the fork tests. The configured deployment test also requires `VRF_SUBSCRIPTION_ID` for a subscription funded with Sepolia ETH. Tests skip when their required configuration is absent.
+Set `SEPOLIA_RPC_URL` to enable the fork tests. The configured deployment test also requires `VRF_SUBSCRIPTION_ID` for a subscription funded with at least 0.31 Sepolia ETH. Tests skip when their required configuration is absent.
 
 Run the full suite, including forks, with the following command.
 
@@ -128,10 +128,14 @@ The [deployment script](scripts/DeployRotaVault.s.sol) supports two networks.
 
 ## Contract usage
 
+The vault starts active. The admin can call `stop()` and `resume()`. When `paused()` is true, purchases and new spins revert. Transfers, pending results, retries, claims, fee withdrawals and pool funding remain available.
+
+On Sepolia each spin requires a successful native subscription balance check of at least 0.31 Sepolia ETH. A failed check preserves the ticket and allowance. The admin must also fund `fillRefundPool()` separately. Each spin reserves 0.1 ETH. Three unanswered spins aged ten minutes block new spins until recovery. See [refunds and outage recovery](docs/ARCHITECTURE.md#sepolia-refunds-and-outage-recovery). See [Sepolia randomness](docs/ARCHITECTURE.md#sepolia-randomness) for the reserve estimate and its limits.
+
 1. Call `RotaVault.deposit()` with test ETH. Sending 0.35 ETH buys three ALEA and returns 0.05 ETH.
 2. Approve the **wheel** to spend up to the number of tickets you intend to play. A direct token transfer to a game contract can strand credits.
 3. Call `spin()` once per ticket. Save the transaction hash and the spin ID from `SpinRequested`.
-4. Wait for `SpinSettled`. A successful spin transaction only confirms the request. The event reports the prize credited by the vault.
+4. Watch for `SpinSettled`. If no valid Sepolia callback arrives strictly before 24 hours, call `claimRefund(spinId)` for 0.1 ETH. Late results are ignored. A timely stored result remains eligible for delivery after the deadline. A successful spin transaction only confirms the request. The event reports the prize credited by the vault.
 5. Call `claim()` at any time after a positive award. A partial payment leaves the balance available for another claim when liquidity returns.
 
 ## License

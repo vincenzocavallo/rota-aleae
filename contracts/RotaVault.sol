@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import {OracleGuard} from "./OracleGuard.sol";
 import {NetworkConfig} from "./NetworkConfig.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Pausable} from "@openzeppelin/contracts/utils/Pausable.sol";
 import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 
 import {AleaToken} from "./AleaToken.sol";
@@ -11,7 +13,17 @@ import {SepoliaVRF} from "./SepoliaVRF.sol";
 
 /// @title Rota Aleae ticket sales and prize accounting
 /// @notice Custodies test ETH. Outstanding winnings may exceed the current prize pool.
-contract RotaVault is ReentrancyGuard {
+contract RotaVault is ReentrancyGuard, Pausable, OracleGuard {
+    SepoliaVRF private adapter;
+    uint256 public refundPool;
+    uint256 public reservedRefunds;
+
+    error RefundUnavailable();
+    error InsufficientRefundPool();
+    event RefundPoolFilled(uint256 amount);
+    event Refunded(uint256 indexed id, address indexed player, uint256 amount);
+    event OracleHealthReset(uint256 indexed throughSpin);
+
     /// @notice Wei per whole ALEA. The price includes the admin fee.
     uint256 public constant TOKEN_PRICE = 0.1 ether;
     /// @notice Fixed fee in wei for each purchased ALEA.
@@ -75,11 +87,21 @@ contract RotaVault is ReentrancyGuard {
         _;
     }
 
+    /// @notice Suspend purchases and new spins while keeping settlement and payments available.
+    function stop() external onlyAdmin {
+        _pause();
+    }
+
+    /// @notice Reopen purchases and allow new spins subject to provider checks.
+    function resume() external onlyAdmin {
+        _unpause();
+    }
+
     // Ticket sales and funding
 
     /// @notice Mint whole credits and immediately return any excess wei to the caller.
     /// @dev Available before wheel setup. A failed refund rolls back the entire purchase.
-    function deposit() external payable nonReentrant {
+    function deposit() external payable nonReentrant whenNotPaused {
         if (msg.value < TOKEN_PRICE) revert BelowMinimum();
         uint256 credits = msg.value / TOKEN_PRICE;
         uint256 remainder = msg.value % TOKEN_PRICE;
@@ -95,6 +117,46 @@ contract RotaVault is ReentrancyGuard {
     function fill() external payable onlyAdmin {
         availablePool += msg.value;
         emit Filled(msg.value);
+    }
+
+    /// @notice Dedicated Sepolia backing, including unclaimed expired spins.
+    function fillRefundPool() external payable onlyAdmin {
+        if (address(adapter) == address(0)) revert InvalidSepoliaSetup();
+        refundPool += msg.value;
+        emit RefundPoolFilled(msg.value);
+    }
+
+    function claimRefund(uint256 id) external nonReentrant {
+        uint256 deadline = waiting[id].deadline;
+        if (pendingPlayer[id] != msg.sender || deadline == 0 || block.timestamp < deadline) revert RefundUnavailable();
+        delete pendingPlayer[id];
+        // Paying a refund is not evidence that the oracle recovered.
+        reservedRefunds -= TOKEN_PRICE;
+        refundPool -= TOKEN_PRICE;
+        emit Refunded(id, msg.sender, TOKEN_PRICE);
+        _payCaller(TOKEN_PRICE);
+    }
+
+    /// @dev Called on first word receipt, independently of subsequent delivery retries.
+    function recordResponse(uint256 id) external returns (bool) {
+        if (msg.sender != address(adapter)) revert Unauthorized();
+        uint256 deadline = waiting[id].deadline;
+        if (deadline == 0 || block.timestamp >= deadline) return false;
+        _received(id);
+        reservedRefunds -= TOKEN_PRICE;
+        return true;
+    }
+
+    function testOracle() external onlyAdmin returns (uint256) {
+        if (address(adapter) == address(0)) revert InvalidSepoliaSetup();
+        return adapter.probe();
+    }
+
+    function confirmProbe() external {
+        if (msg.sender != address(adapter)) revert Unauthorized();
+        uint256 through = wheel.lastRequestId();
+        _resetHealth(through);
+        emit OracleHealthReset(through);
     }
 
     // Withdrawals
@@ -146,7 +208,8 @@ contract RotaVault is ReentrancyGuard {
         if (block.chainid != NetworkConfig.SEPOLIA || address(wheel) != address(0) || subscriptionId == 0) {
             revert InvalidSepoliaSetup();
         }
-        return _enableWheel(address(new SepoliaVRF(subscriptionId)));
+        adapter = new SepoliaVRF(subscriptionId);
+        return _enableWheel(address(adapter));
     }
 
     function _enableWheel(address source) private returns (RotaWheel) {
@@ -158,7 +221,12 @@ contract RotaVault is ReentrancyGuard {
     /// @notice Consume an approved ticket even when the pool is empty.
     /// @param id Unique ID assigned by the wheel.
     /// @param player Caller of spin who approved the wheel.
-    function openSpin(uint256 id, address player) external onlyWheel {
+    function openSpin(uint256 id, address player) external onlyWheel whenNotPaused {
+        if (address(adapter) != address(0)) {
+            _track(id);
+            if (refundPool - reservedRefunds < TOKEN_PRICE) revert InsufficientRefundPool();
+            reservedRefunds += TOKEN_PRICE;
+        }
         pendingPlayer[id] = player;
         token.burnForSpin(player, msg.sender);
     }
