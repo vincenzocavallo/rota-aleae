@@ -7,7 +7,7 @@
 
 This repository contains the Solidity smart contracts, deployment scripts and Foundry test suite for Rota Aleae.
 
-[Documentation](#documentation) · [Project structure](#project-structure) · [Setup](#setup) · [Tests](#tests) · [Deployment](#deployment) · [Contract usage](#contract-usage)
+[Sepolia contracts](#sepolia-contracts) · [Documentation](#documentation) · [Project structure](#project-structure) · [Setup](#setup) · [Tests](#tests) · [Deployment](#deployment) · [Contract usage](#contract-usage)
 
 ## What is Rota Aleae?
 
@@ -16,6 +16,19 @@ Rota Aleae is a prize wheel for Ethereum test networks. Players buy transferable
 The theoretical return is 88% in credited prizes. For every 100 spins, tickets contribute 9 ETH to the pool and expected prizes total 8.8 ETH. Actual prizes can exceed available liquidity.
 
 The vault credits winnings when the result arrives. Players can collect multiple awards in one claim. If the pool cannot cover a claim, the vault pays what it can and keeps the remaining balance on record.
+
+## Sepolia contracts
+
+Ethereum Sepolia (chain ID 11155111) · [Deployment source](https://github.com/vincenzocavallo/rota-aleae/tree/fbecbf8e565bd1cbe53f5bd105f73738e67d6638)
+
+| Contract | Verified source on Sepolia Etherscan |
+| --- | --- |
+| RotaVault | [`0x961c8AFa5668439fda46f38B1A1Cd490c29EC628`](https://sepolia.etherscan.io/address/0x961c8AFa5668439fda46f38B1A1Cd490c29EC628#code) |
+| AleaToken | [`0x03910a61e915d35B6df3cF1B47606AEE598783dF`](https://sepolia.etherscan.io/address/0x03910a61e915d35B6df3cF1B47606AEE598783dF#code) |
+| SepoliaVRF | [`0x2490b14D52bbcA20Fe7e7FAE237F6Aa66d51Eb6E`](https://sepolia.etherscan.io/address/0x2490b14D52bbcA20Fe7e7FAE237F6Aa66d51Eb6E#code) |
+| RotaWheel | [`0x158DD0E1950c24AC96bCA05D2367bF1305d95b66`](https://sepolia.etherscan.io/address/0x158DD0E1950c24AC96bCA05D2367bF1305d95b66#code) |
+
+To index spins and refunds, start at [wheel registration in block 12,433,370](https://sepolia.etherscan.io/tx/0xeabb6b9bd6a86b0d96f58385556938696169617326d258971a727a707da0c693). Read spin events from RotaWheel and refund events from RotaVault.
 
 ## Documentation
 
