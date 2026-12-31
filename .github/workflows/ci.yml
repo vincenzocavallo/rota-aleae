@@ -27,3 +27,30 @@ jobs:
         run: forge test --no-match-path 'tests/fork/*' -vv
       - name: Exercise Sepolia callbacks with Amsterdam gas accounting
         run: forge test --hardfork amsterdam --isolate --match-contract SepoliaVRFTest -vv
+
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Start local contracts
+        run: docker compose up --wait --wait-timeout 240
+      - name: Check host RPC and frontend files
+        run: |
+          docker compose cp anvil:/tmp/local-contracts ./local-contracts
+          cd local-contracts
+          jq -e '.chainId == 31337' addresses.json
+          for name in RotaVault AleaToken RotaWheel MockRandomness; do
+            jq -e 'type == "array" and length > 0' "$name.json"
+            address=$(jq -er --arg name "$name" '.[$name]' addresses.json)
+            curl -fsS http://127.0.0.1:8545 -H 'Content-Type: application/json' \
+              -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_getCode\",\"params\":[\"$address\",\"latest\"]}" |
+              jq -e '.result | startswith("0x") and length > 2'
+          done
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down

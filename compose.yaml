@@ -1,0 +1,20 @@
+services:
+  anvil:
+    image: ghcr.io/foundry-rs/foundry:v1.11.0
+    working_dir: /tmp
+    entrypoint: ["/bin/sh", "/start.sh"]
+    ports:
+      - "127.0.0.1:8545:8545"
+    volumes:
+      - ./docker/start.sh:/start.sh:ro
+      - ./foundry.toml:/tmp/foundry.toml:ro
+      - ./remappings.txt:/tmp/remappings.txt:ro
+      - ./contracts:/tmp/contracts:ro
+      - ./scripts:/tmp/scripts:ro
+      - ./lib:/tmp/lib:ro
+    healthcheck:
+      test: ["CMD-SHELL", "test -s local-contracts/addresses.json && cast block-number --rpc-url http://127.0.0.1:8545"]
+      interval: 3s
+      timeout: 5s
+      start_period: 120s
+      retries: 5

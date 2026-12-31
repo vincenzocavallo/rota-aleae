@@ -7,7 +7,7 @@
 
 This repository contains the Solidity smart contracts, deployment scripts and Foundry test suite for Rota Aleae.
 
-[Sepolia contracts](#sepolia-contracts) · [Documentation](#documentation) · [Project structure](#project-structure) · [Setup](#setup) · [Tests](#tests) · [Deployment](#deployment) · [Contract usage](#contract-usage)
+[Sepolia contracts](#sepolia-contracts) · [Documentation](#documentation) · [Project structure](#project-structure) · [Docker](#local-blockchain-with-docker) · [Native setup](#setup) · [Tests](#tests) · [Deployment](#deployment) · [Contract usage](#contract-usage)
 
 ## What is Rota Aleae?
 
@@ -59,7 +59,42 @@ To index spins and refunds, start at [wheel registration in block 12,433,370](ht
 
 ## Getting started
 
-### Requirements
+### Local blockchain with Docker
+
+Use this option to connect your own frontend or RPC client to a fresh Anvil blockchain. You need Git and Docker with Compose v2 supporting `up --wait`. The first run downloads Foundry and the Solidity compiler. No local Foundry installation, wallet, `.env` or Sepolia subscription is required.
+
+From the repository root, with Docker running and port 8545 free, run:
+
+```sh
+git submodule update --init --recursive
+docker compose up --wait
+docker compose logs anvil
+```
+
+Wait for `Rota Aleae ready` in the logs. The preceding JSON lists all four deployed addresses. Connect to `http://127.0.0.1:8545` with chain ID `31337` and currency symbol `ETH`. The node exposes unlocked disposable accounts. Keep it local and use test funds only.
+
+To export the addresses and ABI arrays for your client, run:
+
+```sh
+mkdir -p local-contracts
+docker compose cp anvil:/tmp/local-contracts/. ./local-contracts/
+```
+
+The ignored `local-contracts/` directory contains `addresses.json` and one ABI file per contract (`RotaVault.json`, `AleaToken.json`, `RotaWheel.json`, `MockRandomness.json`). Refresh these files after redeploying.
+
+**Local spins need manual settlement.** The first Anvil account is the mock operator. After a player spins, use the spin ID from `SpinRequested` and the mock address from the logs. For example, to settle the first pending spin as a jackpot on a fresh chain, replace the placeholder and run:
+
+```sh
+docker compose exec anvil cast send 0xREPLACE_WITH_MOCK_ADDRESS \
+  'fulfill(uint256,uint256)' 1 999 --rpc-url http://127.0.0.1:8545 \
+  --from 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 --unlocked
+```
+
+See the [Anvil walkthrough](docs/ANVIL.md) for purchase, approval, spin and claim examples. Docker already starts the node and deploys the contracts. To run Cast inside the container, prefix each `cast` command with `docker compose exec -T anvil`.
+
+Run `docker compose down` to stop and remove the container. Every restart creates a fresh chain and discards previous game state. If startup fails, check `docker compose logs anvil`, the submodules and port 8545.
+
+### Native requirements
 
 - Git with submodule support
 - Foundry with Forge, Cast and Anvil. The [CI workflow](.github/workflows/ci.yml) uses v1.11.0.
